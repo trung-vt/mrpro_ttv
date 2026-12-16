@@ -1,19 +1,27 @@
 """Tests for the KData class."""
 
+import datetime
+import io
 import re
+import shutil
 from collections.abc import Sequence
 from types import EllipsisType
 from typing import Literal
+from xml.etree import ElementTree as ET
 
+import h5py
+import ismrmrd
 import pytest
 import torch
 from einops import repeat
-from mrpro.data import KData, KHeader, KTrajectory, SpatialDimension
+from ismrmrd.serialization import ProtocolSerializer
+from mrpro.data import KData, KHeader, KNoise, KTrajectory, SpatialDimension
 from mrpro.data.acq_filters import has_n_coils, is_coil_calibration_acquisition, is_image_acquisition
 from mrpro.data.Dataclass import InconsistentDeviceError
+from mrpro.data.enums import TrajectoryType
 from mrpro.data.traj_calculators import KTrajectoryIsmrmrd
 from mrpro.data.traj_calculators.KTrajectoryCalculator import DummyTrajectory
-from mrpro.operators import FastFourierOp
+from mrpro.operators import FastFourierOp, LinearOperator
 from mrpro.utils import RandomGenerator
 
 from tests import relative_image_difference
@@ -24,6 +32,79 @@ def test_KData_from_file(ismrmrd_cart) -> None:
     """Read in data from file."""
     kdata = KData.from_file(ismrmrd_cart.filename, DummyTrajectory())
     assert kdata is not None
+
+
+def test_KData_from_file_repairs_missing_required_xml_fields(ismrmrd_cart, tmp_path) -> None:
+    """Required fields omitted by older writers are repaired without changing the file."""
+    filename = tmp_path / 'missing_fields.h5'
+    shutil.copy2(ismrmrd_cart.filename, filename)
+    with h5py.File(filename, 'r+') as file:
+        xml = file['dataset/xml'][0]
+        root = ET.fromstring(xml)  # noqa: S314
+        namespace = root.tag.partition('}')[0].removeprefix('{')
+        qualified = lambda name: f'{{{namespace}}}{name}'  # noqa: E731
+        encoding = root.find(qualified('encoding'))
+        assert encoding is not None
+        trajectory = encoding.find(qualified('trajectory'))
+        assert trajectory is not None
+        encoding.remove(trajectory)
+        measurement = ET.Element(qualified('measurementInformation'))
+        ET.SubElement(measurement, qualified('protocolName')).text = 'legacy'
+        acquisition_system = root.find(qualified('acquisitionSystemInformation'))
+        assert acquisition_system is not None
+        root.insert(list(root).index(acquisition_system), measurement)
+        file['dataset/xml'][0] = ET.tostring(root, encoding='utf-8')
+        xml_before = file['dataset/xml'][0]
+
+    kdata = KData.from_file(
+        filename, DummyTrajectory(), header_overwrites={'trajectory_type': TrajectoryType.CARTESIAN}
+    )
+
+    assert kdata.header.patient_position.value == 'HFS'
+    assert kdata.header.trajectory_type.value == 'cartesian'
+    with h5py.File(filename, 'r') as file:
+        assert file['dataset/xml'][0] == xml_before
+
+
+def test_KData_from_file_repairs_invalid_patient_position(ismrmrd_cart, tmp_path) -> None:
+    """Legacy free-text patient positions fall back to the KHeader default."""
+    filename = tmp_path / 'invalid_patient_position.h5'
+    shutil.copy2(ismrmrd_cart.filename, filename)
+    with h5py.File(filename, 'r+') as file:
+        root = ET.fromstring(file['dataset/xml'][0])  # noqa: S314
+        namespace = root.tag.partition('}')[0].removeprefix('{')
+        qualified = lambda name: f'{{{namespace}}}{name}'  # noqa: E731
+        measurement = ET.Element(qualified('measurementInformation'))
+        ET.SubElement(measurement, qualified('patientPosition')).text = 'head first'
+        acquisition_system = root.find(qualified('acquisitionSystemInformation'))
+        assert acquisition_system is not None
+        root.insert(list(root).index(acquisition_system), measurement)
+        file['dataset/xml'][0] = ET.tostring(root, encoding='utf-8')
+
+    with pytest.warns(Warning, match='not a valid'):
+        kdata = KData.from_file(filename, DummyTrajectory())
+    assert kdata.header.patient_position.value == 'HFS'
+
+
+def test_KData_from_file_does_not_repair_unrelated_required_fields(ismrmrd_cart, tmp_path) -> None:
+    """Compatibility handling remains limited to fields with safe defaults."""
+    filename = tmp_path / 'missing_recon_space.h5'
+    shutil.copy2(ismrmrd_cart.filename, filename)
+    with h5py.File(filename, 'r+') as file:
+        root = ET.fromstring(file['dataset/xml'][0])  # noqa: S314
+        namespace = root.tag.partition('}')[0].removeprefix('{')
+        qualified = lambda name: f'{{{namespace}}}{name}'  # noqa: E731
+        encoding = root.find(qualified('encoding'))
+        assert encoding is not None
+        recon_space = encoding.find(qualified('reconSpace'))
+        assert recon_space is not None
+        encoding.remove(recon_space)
+        file['dataset/xml'][0] = ET.tostring(root, encoding='utf-8')
+
+    # The XML parser raises TypeError with ismrmrd >=1.15; older versions
+    # defer validation to KHeader, which raises ValueError instead.
+    with pytest.raises((TypeError, ValueError), match=r'reconSpace|Missing parameters'):
+        KData.from_file(filename, DummyTrajectory())
 
 
 def test_KData_random_cart_undersampling(ismrmrd_cart_random_us) -> None:
@@ -84,6 +165,13 @@ def test_KData_from_file_diff_nky_for_rep(ismrmrd_cart_invalid_reps) -> None:
         kdata = KData.from_file(ismrmrd_cart_invalid_reps.filename, DummyTrajectory())
     assert kdata.data.shape[-2] == 1, 'k1 should be 1'
     assert kdata.data.shape[-3] == 1, 'k2 should be 1'
+
+
+def test_KData_reshape_by_idx_idempotent(ismrmrd_cart) -> None:
+    """Test reshape_by_idx method is idempotent."""
+    kdata = KData.from_file(ismrmrd_cart.filename, DummyTrajectory())
+    kdata_reshaped = kdata.reshape_by_idx()
+    assert kdata.shape == kdata_reshaped.shape
 
 
 def test_KData_calibration_lines(ismrmrd_cart_with_calibration_lines) -> None:
@@ -346,23 +434,54 @@ def test_KData_remove_readout_os(monkeypatch, random_kheader: KHeader) -> None:
 
 
 def test_KData_compress_coils(ismrmrd_cart_high_res) -> None:
-    """Test coil combination does not alter image content (much)."""
+    """Test coil combination does not alter image content."""
     kdata = KData.from_file(ismrmrd_cart_high_res.filename, DummyTrajectory())
-    kdata = kdata.compress_coils(n_compressed_coils=4)
+    kdata_compressed = kdata.compress_coils(n_compressed_coils=2)
+    assert kdata.shape[-4] != 2, 'coil compression changed original data'
+    assert kdata_compressed.shape[-4] == 2, 'coil compression did not compress to correct number of coils'
+
+    # RSS should stay the same after compression
     ff_op = FastFourierOp(
-        dim=(-1, -2),
-        recon_matrix=[kdata.header.recon_matrix.x, kdata.header.recon_matrix.y],
-        encoding_matrix=[kdata.header.encoding_matrix.x, kdata.header.encoding_matrix.y],
+        dim=(-1, -2), recon_matrix=kdata.header.recon_matrix, encoding_matrix=kdata.header.encoding_matrix
     )
     (reconstructed_img,) = ff_op.adjoint(kdata.data)
+    (reconstructed_img_compressed,) = ff_op.adjoint(kdata_compressed.data)
+    reconstructed_img = reconstructed_img.abs().square().sum(-4).sqrt()
+    reconstructed_img_compressed = reconstructed_img_compressed.abs().square().sum(-4).sqrt()
+    assert relative_image_difference(reconstructed_img, reconstructed_img_compressed) <= 0.01
 
-    # Image content of each coil is the same. Therefore we only compare one coil image but we need to normalize.
-    reconstructed_img = reconstructed_img[0, 0, 0, ...].abs()
-    reconstructed_img /= reconstructed_img.max()
-    ref_img = ismrmrd_cart_high_res.img_ref[0, 0, 0, ...].abs()
-    ref_img /= ref_img.max()
 
-    assert relative_image_difference(reconstructed_img, ref_img) <= 0.1
+def test_KData_compress_coils_return_compression_op(consistently_shaped_kdata: KData) -> None:
+    """Test returning the coil compression operator."""
+    n_compressed_coils = 2
+    orig_kdata_shape = consistently_shaped_kdata.data.shape
+
+    kdata, compression_op = consistently_shaped_kdata.compress_coils(
+        n_compressed_coils=n_compressed_coils, return_compression_op=True
+    )
+    (compressed_data,) = compression_op(consistently_shaped_kdata.data)
+    (expanded_data,) = compression_op.H(kdata.data)
+
+    assert kdata.data.shape == (*orig_kdata_shape[:-4], n_compressed_coils, *orig_kdata_shape[-3:])
+    assert isinstance(compression_op, LinearOperator)
+    torch.testing.assert_close(compressed_data, kdata.data)
+    assert expanded_data.shape == consistently_shaped_kdata.data.shape
+
+
+def test_KData_compress_coils_rotate(consistently_shaped_kdata: KData) -> None:
+    """Test coil compression with varimax rotation."""
+    n_compressed_coils = 2
+
+    kdata, compression_op = consistently_shaped_kdata.compress_coils(
+        n_compressed_coils=n_compressed_coils, return_compression_op=True
+    )
+    (data_expanded,) = compression_op.H(kdata.data)
+
+    kdata_rotated, rotated_compression_op = consistently_shaped_kdata.compress_coils(
+        n_compressed_coils=n_compressed_coils, rotate=True, return_compression_op=True
+    )
+    (data_expanded_rotated,) = rotated_compression_op.H(kdata_rotated.data)
+    torch.testing.assert_close(data_expanded, data_expanded_rotated)
 
 
 @pytest.mark.parametrize(
@@ -370,6 +489,7 @@ def test_KData_compress_coils(ismrmrd_cart_high_res) -> None:
     [
         (None, ...),
         ((0,), ...),
+        ((0, 1), ...),
         ((-2, -1), ...),
         (None, (-1, -2, -3)),
         (None, (0, -1, -2, -3)),
@@ -377,6 +497,7 @@ def test_KData_compress_coils(ismrmrd_cart_high_res) -> None:
     ids=[
         'single_compression',
         'batching_along_dim0',
+        'batching_along_leading_dims',
         'batching_along_dim-2_and_dim-1',
         'single_compression_for_last_3_dims',
         'single_compression_for_last_3_and_first_dims',
@@ -412,6 +533,50 @@ def test_KData_compress_coils_error_n_coils(consistently_shaped_kdata: KData) ->
     existing_coils = consistently_shaped_kdata.data.shape[-4]
     with pytest.raises(ValueError, match='greater'):
         consistently_shaped_kdata.compress_coils(existing_coils + 1)
+
+
+def test_KData_prewhiten() -> None:
+    """Test split and batched prewhitening for tensor and KNoise inputs."""
+    n_batch = 2
+    n_coils = 4
+    n_k0 = 1024
+
+    rng = RandomGenerator(0)
+    kspace_data = rng.complex64_tensor((n_batch, n_coils, 1, 1, n_k0))
+    noise_data = rng.complex64_tensor((n_batch, n_coils, 1, 1, n_k0))
+
+    # create correlation between first two coils
+    noise_data[:, 0] += noise_data[:, 1] / 2
+    kspace_data[..., 0, :, :, :] += kspace_data[..., 1, :, :, :] / 2
+
+    traj = DummyTrajectory()(n_k0, torch.zeros(1, 1, 1, 1, 1), torch.zeros(1, 1, 1, 1, 1))
+    matrix = SpatialDimension(1, 1, n_k0)
+    kdata = KData(header=KHeader(matrix, matrix, matrix, matrix), data=kspace_data, traj=traj)
+    knoise = KNoise(noise_data)
+
+    whitened = kdata.prewhiten(knoise)
+
+    # result should have cloned header
+    assert whitened.header is not kdata.header
+    assert whitened.traj.kx is not kdata.traj.kx
+    assert (whitened.traj.kx == kdata.traj.kx).all()
+
+    # result should be uncorrelated
+    covariance = (1.0 / n_k0) * torch.einsum('ax,bx->ab', whitened.data[0].squeeze(), whitened.data.conj()[0].squeeze())
+    torch.testing.assert_close(covariance, torch.eye(n_coils, dtype=torch.complex64), atol=0.1, rtol=0)
+
+    # batch equivalence
+    split_whitened = torch.cat(
+        [kdata[idx].prewhiten(noise_data[idx, :, 0, 0, :]).data for idx in range(n_batch)],
+        dim=0,
+    )
+    tensor_whitened = kdata.prewhiten(noise_data[..., 0, 0, :])
+    torch.testing.assert_close(whitened.data, split_whitened)
+    torch.testing.assert_close(tensor_whitened.data, split_whitened)
+
+    shared_noise_whitened = kdata.prewhiten(noise_data[:1, :, 0, 0, :])
+    broadcast_knoise_whitened = kdata.prewhiten(KNoise(noise_data[:1]))
+    torch.testing.assert_close(shared_noise_whitened.data, broadcast_knoise_whitened.data)
 
 
 def test_KData_to_file(ismrmrd_cart, tmp_path_factory):
@@ -474,3 +639,249 @@ def test_KData_repr(consistently_shaped_kdata: KData) -> None:
 \s{5}patient_name: unknown""",
         actual_repr,
     )
+
+
+def test_KData_from_ismrmrd_matches_from_file(ismrmrd_cart) -> None:
+    """from_ismrmrd should produce the same result as from_file."""
+    kdata_from_file = KData.from_file(ismrmrd_cart.filename, DummyTrajectory())
+    kdata_from_ismrmrd = KData.from_ismrmrd(ismrmrd_cart.ismrmrd_header, ismrmrd_cart.acquisitions, DummyTrajectory())
+    torch.testing.assert_close(kdata_from_ismrmrd.data, kdata_from_file.data)
+    torch.testing.assert_close(kdata_from_ismrmrd.traj.as_tensor(), kdata_from_file.traj.as_tensor())
+    assert kdata_from_ismrmrd.data.shape == kdata_from_file.data.shape
+
+
+def test_KData_from_ismrmrd_manual_filter(ismrmrd_cart) -> None:
+    """from_ismrmrd with pre-filtered acquisitions and acquisition_filter_criterion=None should match default."""
+    # Pre-filter manually, then pass with no filter criterion
+    image_acquisitions = [acq for acq in ismrmrd_cart.acquisitions if is_image_acquisition(acq)]
+    kdata_manual_filtered = KData.from_ismrmrd(
+        ismrmrd_cart.ismrmrd_header,
+        image_acquisitions,
+        DummyTrajectory(),
+        acquisition_filter_criterion=None,
+    )
+
+    kdata_default = KData.from_ismrmrd(
+        ismrmrd_cart.ismrmrd_header,
+        ismrmrd_cart.acquisitions,
+        DummyTrajectory(),
+    )
+    torch.testing.assert_close(kdata_manual_filtered.data, kdata_default.data)
+
+
+def test_Kdata_from_ismrmrd_without_filter_raise_warning(ismrmrd_cart) -> None:
+    """from_ismrmrd without filter criterion should raise warning for test data with noise acquisitions."""
+    with pytest.raises(
+        UserWarning,
+        match='There are different numbers of acquisitions in different combinations of the labels repetition:',
+    ):
+        KData.from_ismrmrd(
+            ismrmrd_cart.ismrmrd_header,
+            ismrmrd_cart.acquisitions,
+            DummyTrajectory(),
+            acquisition_filter_criterion=None,
+        )
+
+
+def test_KData_from_ismrmrd_modification_time(ismrmrd_cart) -> None:
+    """from_ismrmrd should use the provided modification_time as fallback."""
+    custom_time = datetime.datetime(2020, 6, 15, 12, 0, 0)
+    kdata = KData.from_ismrmrd(
+        ismrmrd_cart.ismrmrd_header, ismrmrd_cart.acquisitions, DummyTrajectory(), modification_time=custom_time
+    )
+    assert kdata.header.datetime == custom_time
+
+
+def test_KData_from_ismrmrd_default_modification_time(ismrmrd_cart) -> None:
+    """from_ismrmrd without modification_time should fall back to now()."""
+    before = datetime.datetime.now()
+    kdata = KData.from_ismrmrd(ismrmrd_cart.ismrmrd_header, ismrmrd_cart.acquisitions, DummyTrajectory())
+    after = datetime.datetime.now()
+    assert kdata.header.datetime is not None
+    assert before <= kdata.header.datetime <= after
+
+
+def test_KData_from_ismrmrd_header_overwrites(ismrmrd_cart) -> None:
+    """from_ismrmrd should apply header_overwrites."""
+    kdata = KData.from_ismrmrd(
+        ismrmrd_cart.ismrmrd_header, ismrmrd_cart.acquisitions, DummyTrajectory(), header_overwrites={'tr': [12.34]}
+    )
+    assert kdata.header.tr == [12.34]
+
+
+def test_KData_from_ismrmrd_empty_after_filter(ismrmrd_cart) -> None:
+    """from_ismrmrd should raise an error if no acquisitions remain after filtering."""
+    with pytest.raises(ValueError, match='No acquisitions meeting the given filter criteria were found'):
+        KData.from_ismrmrd(
+            ismrmrd_cart.ismrmrd_header,
+            ismrmrd_cart.acquisitions,
+            DummyTrajectory(),
+            acquisition_filter_criterion=lambda _: False,
+        )
+
+
+@pytest.mark.parametrize('source', ['str', 'path', 'file', 'bytesio'])
+def test_KData_from_ismrmrd_stream(ismrmrd_cart_stream, source: Literal['str', 'path', 'file', 'bytesio']) -> None:
+    """from_ismrmrd_stream matches from_ismrmrd for paths and file-like objects."""
+    kdata_from_ismrmrd = KData.from_ismrmrd(
+        ismrmrd_cart_stream.ismrmrd_header, ismrmrd_cart_stream.acquisitions, DummyTrajectory()
+    )
+    stream_path = ismrmrd_cart_stream.filename.with_suffix('.ismrmrd')
+
+    if source == 'str':
+        kdata_from_ismrmrd_stream = KData.from_ismrmrd_stream(str(stream_path), DummyTrajectory())
+    elif source == 'path':
+        kdata_from_ismrmrd_stream = KData.from_ismrmrd_stream(stream_path, DummyTrajectory())
+    elif source == 'file':
+        with stream_path.open('rb') as file:
+            kdata_from_ismrmrd_stream = KData.from_ismrmrd_stream(file, DummyTrajectory())
+            assert not file.closed, 'from_ismrmrd_stream must not close a passed-in file object'
+    else:
+        stream = io.BytesIO(stream_path.read_bytes())
+        kdata_from_ismrmrd_stream = KData.from_ismrmrd_stream(stream, DummyTrajectory())
+        assert not stream.closed, 'from_ismrmrd_stream must not close a passed-in file object'
+
+    torch.testing.assert_close(kdata_from_ismrmrd_stream.data, kdata_from_ismrmrd.data)
+    torch.testing.assert_close(kdata_from_ismrmrd_stream.traj.as_tensor(), kdata_from_ismrmrd.traj.as_tensor())
+
+
+def test_KData_from_file_dispatch(ismrmrd_cart_stream) -> None:
+    """from_file dispatches to the HDF5 or stream reader based on file content."""
+    h5_path = ismrmrd_cart_stream.filename
+    stream_path = ismrmrd_cart_stream.filename.with_suffix('.ismrmrd')
+    kdata_hdf5 = KData.from_ismrmrd_hdf5(h5_path, DummyTrajectory())
+
+    kdata_from_stream_file = KData.from_file(stream_path, DummyTrajectory())
+    torch.testing.assert_close(kdata_from_stream_file.data, kdata_hdf5.data)
+    torch.testing.assert_close(kdata_from_stream_file.traj.as_tensor(), kdata_hdf5.traj.as_tensor())
+
+    kdata_from_h5_file = KData.from_file(h5_path, DummyTrajectory())
+    torch.testing.assert_close(kdata_from_h5_file.data, kdata_hdf5.data)
+    torch.testing.assert_close(kdata_from_h5_file.traj.as_tensor(), kdata_hdf5.traj.as_tensor())
+
+    kdata_from_stream_bytesio = KData.from_file(io.BytesIO(stream_path.read_bytes()), DummyTrajectory())
+    torch.testing.assert_close(kdata_from_stream_bytesio.data, kdata_hdf5.data)
+    torch.testing.assert_close(kdata_from_stream_bytesio.traj.as_tensor(), kdata_hdf5.traj.as_tensor())
+
+
+def test_KData_from_ismrmrd_stream_multiple_measurements(ismrmrd_cart_stream) -> None:
+    """A stream containing two measurements yields the selected dataset via dataset_idx.
+
+    Non-acquisition objects (waveforms, text messages) in the stream are ignored.
+    """
+    header = ismrmrd_cart_stream.ismrmrd_header
+    acquisitions = ismrmrd_cart_stream.acquisitions
+    rep0_acquisitions = [acq for acq in acquisitions if acq.idx.repetition == 0]
+
+    stream = io.BytesIO()
+    with ProtocolSerializer(stream) as serializer:
+        serializer.serialize(header)
+        serializer.serialize(ismrmrd.Waveform())
+        serializer.serialize('some text message')
+        for acq in acquisitions:
+            serializer.serialize(acq)
+        serializer.serialize(header)
+        serializer.serialize(ismrmrd.Waveform())
+        for acq in rep0_acquisitions:
+            serializer.serialize(acq)
+
+    stream.seek(0)
+    kdata_all = KData.from_ismrmrd_stream(stream, DummyTrajectory(), dataset_idx=0)
+    stream.seek(0)
+    kdata_rep0 = KData.from_ismrmrd_stream(stream, DummyTrajectory(), dataset_idx=-1)
+
+    expected_all = KData.from_ismrmrd(header, acquisitions, DummyTrajectory())
+    expected_rep0 = KData.from_ismrmrd(header, rep0_acquisitions, DummyTrajectory())
+    torch.testing.assert_close(kdata_all.data, expected_all.data)
+    torch.testing.assert_close(kdata_all.traj.as_tensor(), expected_all.traj.as_tensor())
+    torch.testing.assert_close(kdata_rep0.data, expected_rep0.data)
+    torch.testing.assert_close(kdata_rep0.traj.as_tensor(), expected_rep0.traj.as_tensor())
+    assert kdata_all.data.shape[0] == 3
+    assert kdata_rep0.data.shape[0] == 1
+
+
+def test_KData_from_ismrmrd_stream_errors(ismrmrd_cart_stream) -> None:
+    """Streams without a leading header or without any header raise ValueError."""
+    stream = io.BytesIO()
+    with ProtocolSerializer(stream) as serializer:
+        serializer.serialize(ismrmrd_cart_stream.acquisitions[0])
+    stream.seek(0)
+    with pytest.raises(ValueError, match='before the first header'):
+        KData.from_ismrmrd_stream(stream, DummyTrajectory())
+
+    empty_stream = io.BytesIO()
+    with ProtocolSerializer(empty_stream):
+        pass  # only the CLOSE message is written
+    empty_stream.seek(0)
+    with pytest.raises(ValueError, match='No ISMRMRD header'):
+        KData.from_ismrmrd_stream(empty_stream, DummyTrajectory())
+
+
+def test_KData_from_ismrmrd_stream_without_close(ismrmrd_cart_stream) -> None:
+    """A stream truncated before the CLOSE message is still read completely."""
+    stream_path = ismrmrd_cart_stream.filename.with_suffix('.ismrmrd')
+    truncated = stream_path.read_bytes()[:-2]  # strip the trailing 2-byte CLOSE message id
+    kdata = KData.from_ismrmrd_stream(io.BytesIO(truncated), DummyTrajectory())
+    expected = KData.from_ismrmrd_stream(stream_path, DummyTrajectory())
+    torch.testing.assert_close(kdata.data, expected.data)
+    torch.testing.assert_close(kdata.traj.as_tensor(), expected.traj.as_tensor())
+
+
+def test_KData_from_ismrmrd_stream_modification_time(ismrmrd_cart_stream) -> None:
+    """The file modification time is used as header datetime fallback for paths, now() otherwise."""
+    stream_path = ismrmrd_cart_stream.filename.with_suffix('.ismrmrd')
+    kdata = KData.from_ismrmrd_stream(stream_path, DummyTrajectory())
+    assert kdata.header.datetime == datetime.datetime.fromtimestamp(stream_path.stat().st_mtime)
+
+    before = datetime.datetime.now()
+    kdata = KData.from_ismrmrd_stream(io.BytesIO(stream_path.read_bytes()), DummyTrajectory())
+    after = datetime.datetime.now()
+    assert kdata.header.datetime is not None
+    assert before <= kdata.header.datetime <= after
+
+
+def test_KData_from_file_forwards_dataset_idx(ismrmrd_two_measurement_stream) -> None:
+    """from_file forwards dataset_idx to the stream reader."""
+    kdata_all = KData.from_file(ismrmrd_two_measurement_stream, DummyTrajectory(), dataset_idx=0)
+    assert kdata_all.data.shape[0] == 3
+    kdata_rep0 = KData.from_file(ismrmrd_two_measurement_stream, DummyTrajectory(), dataset_idx=-1)
+    assert kdata_rep0.data.shape[0] == 1
+
+
+def test_KData_from_file_forwards_header_overwrites(ismrmrd_two_measurement_stream) -> None:
+    """from_file forwards header_overwrites to the stream reader."""
+    kdata = KData.from_file(ismrmrd_two_measurement_stream, DummyTrajectory(), header_overwrites={'tr': [12.34]})
+    assert kdata.header.tr == [12.34]
+
+
+def test_KData_from_file_forwards_acquisition_filter_criterion(ismrmrd_two_measurement_stream) -> None:
+    """from_file forwards acquisition_filter_criterion to the stream reader."""
+    kdata = KData.from_file(
+        ismrmrd_two_measurement_stream,
+        DummyTrajectory(),
+        dataset_idx=0,
+        acquisition_filter_criterion=lambda acq: is_image_acquisition(acq) and acq.idx.repetition == 0,
+    )
+    assert kdata.data.shape[0] == 1
+
+
+def test_KData_from_file_missing_file(tmp_path) -> None:
+    """from_file and from_ismrmrd_stream raise FileNotFoundError for missing files."""
+    with pytest.raises(FileNotFoundError):
+        KData.from_file(tmp_path / 'does_not_exist.h5', DummyTrajectory())
+    with pytest.raises(FileNotFoundError):
+        KData.from_ismrmrd_stream(tmp_path / 'does_not_exist.ismrmrd', DummyTrajectory())
+
+
+def test_IsmrmrdRawTestData_to_stream_file_object(ismrmrd_cart_stream) -> None:
+    """to_stream can write to an open binary file object without closing it."""
+    stream_path = ismrmrd_cart_stream.filename.with_suffix('.ismrmrd')
+
+    buf = io.BytesIO()
+    ismrmrd_cart_stream.to_stream(buf)
+    assert not buf.closed
+    buf.seek(0)
+    kdata_from_buf = KData.from_ismrmrd_stream(buf, DummyTrajectory())
+    kdata_from_path = KData.from_ismrmrd_stream(stream_path, DummyTrajectory())
+    torch.testing.assert_close(kdata_from_buf.data, kdata_from_path.data)
+    torch.testing.assert_close(kdata_from_buf.traj.as_tensor(), kdata_from_path.traj.as_tensor())

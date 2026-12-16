@@ -6,36 +6,13 @@ from typing import Literal
 
 import torch
 
-from mrpro.utils.reshape import unsqueeze_left
-
-
-def normalize_index(ndim: int, index: int) -> int:
-    """Normalize possibly negative indices.
-
-    Parameters
-    ----------
-    ndim
-        number of dimensions
-    index
-        index to normalize. negative indices count from the end.
-
-    Raises
-    ------
-    `IndexError`
-        if index is outside ``[-ndim,ndim)``
-    """
-    if 0 <= index < ndim:
-        return index
-    elif -ndim <= index < 0:
-        return ndim + index
-    else:
-        raise IndexError(f'Invalid index {index} for {ndim} data dimensions')
+from mrpro.utils.reshape import normalize_index, unsqueeze_left
 
 
 def pad_or_crop(
     data: torch.Tensor,
     new_shape: Sequence[int] | torch.Size,
-    dim: None | Sequence[int] = None,
+    dim: Sequence[int] | None = None,
     mode: Literal['constant', 'reflect', 'replicate', 'circular'] = 'constant',
     value: float = 0.0,
 ) -> torch.Tensor:

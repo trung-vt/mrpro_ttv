@@ -12,31 +12,27 @@ from mrpro.data.KData import KData
 from mrpro.data.KHeader import KHeader
 from mrpro.data.KNoise import KNoise
 from mrpro.data.KTrajectory import KTrajectory
-from mrpro.data.QData import QData
-from mrpro.data.QHeader import QHeader
 from mrpro.data.Rotation import Rotation
 from mrpro.data.SpatialDimension import SpatialDimension
 
 __all__ = [
-    "AcqIdx",
-    "AcqInfo",
-    "CsmData",
-    "Dataclass",
-    "DcfData",
-    "EncodingLimits",
-    "IData",
-    "IHeader",
-    "InconsistentDeviceError",
-    "KData",
-    "KHeader",
-    "KNoise",
-    "KTrajectory",
-    "Limits",
-    "QData",
-    "QHeader",
-    "Rotation",
-    "SpatialDimension",
-    "acq_filters",
-    "enums",
-    "traj_calculators"
+    'AcqIdx',
+    'AcqInfo',
+    'CsmData',
+    'Dataclass',
+    'DcfData',
+    'EncodingLimits',
+    'IData',
+    'IHeader',
+    'InconsistentDeviceError',
+    'KData',
+    'KHeader',
+    'KNoise',
+    'KTrajectory',
+    'Limits',
+    'Rotation',
+    'SpatialDimension',
+    'acq_filters',
+    'enums',
+    'traj_calculators',
 ]
